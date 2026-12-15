@@ -2,6 +2,7 @@
 import base64
 import json
 import logging
+import time
 
 import requests
 
@@ -11,6 +12,21 @@ TOKEN_URL = "https://kauth.kakao.com/oauth/token"
 SEND_URL = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
 
 logger = logging.getLogger(__name__)
+
+CONNECT_RETRIES = 4
+
+
+def _post_with_retry(url: str, **kwargs) -> requests.Response:
+    """연결 단계 오류(요청이 서버에 닿기 전)에 한해 재시도한다. 일시적 네트워크 장애 대응용."""
+    for attempt in range(1, CONNECT_RETRIES + 1):
+        try:
+            return requests.post(url, **kwargs)
+        except (requests.ConnectTimeout, requests.ConnectionError) as exc:
+            if attempt == CONNECT_RETRIES:
+                raise
+            wait = 5 * attempt
+            logger.warning("카카오 연결 실패(%d/%d), %d초 후 재시도: %s", attempt, CONNECT_RETRIES, wait, exc)
+            time.sleep(wait)
 
 
 def refresh_access_token() -> tuple[str, str | None]:
@@ -25,7 +41,7 @@ def refresh_access_token() -> tuple[str, str | None]:
     }
     if config.KAKAO_CLIENT_SECRET:
         data["client_secret"] = config.KAKAO_CLIENT_SECRET
-    resp = requests.post(TOKEN_URL, data=data, timeout=15)
+    resp = _post_with_retry(TOKEN_URL, data=data, timeout=15)
     if resp.status_code != 200:
         raise RuntimeError(f"카카오 토큰 갱신 실패 ({resp.status_code}): {resp.text}")
 
@@ -47,7 +63,7 @@ def send_text_memo(access_token: str, text: str, link_url: str | None = None, bu
     if link_url:
         template_object["button_title"] = button_title
 
-    resp = requests.post(
+    resp = _post_with_retry(
         SEND_URL,
         headers={"Authorization": f"Bearer {access_token}"},
         data={"template_object": json.dumps(template_object, ensure_ascii=False)},
