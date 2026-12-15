@@ -11,7 +11,7 @@ Actions의 `workflow_dispatch`를 호출해 완전 자동으로 실행됩니다 
    언론사 + 전일 12:00 KST ~ 발행 시점 사이 발행분만 필터링
 2. `FOREIGN_SOURCE_DOMAINS`에 매핑된 각 언론사(WSJ/FT/Nikkei Asia/CNBC)의 공식 RSS 피드에서 수집
    → 전일 12:00 KST ~ 발행 시점 사이 발행분만 필터링
-3. OpenAI(`OPENAI_MODEL`, 기본 `gpt-4o-mini`)가 두 목록을 합쳐서
+3. OpenAI(`OPENAI_MODEL`, 기본 `gpt-4.1`)가 두 목록을 합쳐서
    - 중복/유사 기사 통합
    - 투자와 무관한 기사 제외
    - 해외 기사 한국어 번역
@@ -100,7 +100,7 @@ Actions의 `workflow_dispatch`를 호출해 완전 자동으로 실행됩니다 
 
 | Variable 이름 | 기본값 | 설명 |
 |---|---|---|
-| `OPENAI_MODEL` | `gpt-4o-mini` | 사용할 OpenAI 모델 |
+| `OPENAI_MODEL` | `gpt-4.1` | 사용할 OpenAI 모델 |
 | `NAVER_QUERIES` | `경제,증시,코스피,금리,환율,부동산,수출입` | 국내 뉴스 검색 키워드(쉼표 구분) |
 | `DOMESTIC_SOURCE_DOMAINS` | `mk.co.kr,hankyung.com,mt.co.kr,heraldcorp.com,biz.chosun.com,fnnews.com` | 국내 신뢰 언론사 도메인(쉼표 구분). 매일경제/한국경제/머니투데이/헤럴드경제/조선비즈/파이낸셜뉴스 |
 | `FOREIGN_SOURCE_DOMAINS` | `wsj.com,ft.com,nikkei.com,cnbc.com` | 해외 신뢰 언론사 도메인(쉼표 구분). WSJ/FT/닛케이/CNBC. 각 도메인은 `src/collectors/foreign_news.py`의 `KNOWN_FEEDS`에 등록된 RSS 피드가 있어야 실제로 수집됩니다 |
