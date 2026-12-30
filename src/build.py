@@ -6,7 +6,9 @@ GitHub Pages 배포용 정적 페이지와, 카카오 발송 단계에서 쓸 �
 """
 import json
 import logging
+import html
 import os
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -48,6 +50,24 @@ def _recent_archive_links(exclude_date_str: str) -> list[tuple[str, str]]:
     return [(d, f"archive/{d}.html") for d in dates]
 
 
+RECENT_TITLE_DAYS = 3
+
+
+def _recent_titles(exclude_date_str: str) -> list[str]:
+    """최근 발행호(오늘 제외)의 기사 제목들. 이미 나간 사건을 다시 싣지 않기 위해 쓴다."""
+    if not ARCHIVE_DIR.exists():
+        return []
+    paths = sorted(
+        (p for p in ARCHIVE_DIR.glob("*.html") if p.stem != exclude_date_str), reverse=True
+    )[:RECENT_TITLE_DAYS]
+    titles = []
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        for m in re.finditer(r"<h2>(.*?)</h2>", text):
+            titles.append(re.sub(r"^\d+\.\s*", "", html.unescape(m.group(1))))
+    return titles
+
+
 def _write_github_output(key: str, value: str) -> None:
     path = os.environ.get("GITHUB_OUTPUT")
     if not path:
@@ -82,7 +102,7 @@ def run() -> None:
         selected = []
     else:
         logger.info("OpenAI로 중복 제거/필터링/번역/요약/선별 중 (후보 %d건)", len(candidates))
-        selected = summarizer.select_and_summarize(candidates)
+        selected = summarizer.select_and_summarize(candidates, _recent_titles(date_str))
         logger.info("최종 선별 %d건", len(selected))
 
     ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)

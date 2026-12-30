@@ -1,9 +1,14 @@
 """OpenAI를 이용한 번역/요약/중복 제거/선별"""
 import json
+import logging
 
 from openai import OpenAI
 
 from . import config
+
+logger = logging.getLogger(__name__)
+
+DEDUP_SPARE = 5
 
 SYSTEM_PROMPT = """\
 당신은 개인 투자자를 위한 경제 뉴스 에디터입니다. 아래 후보 기사 목록(JSON)을 검토해서 \
@@ -67,18 +72,71 @@ def _build_candidates_payload(articles: list[dict]) -> str:
     return json.dumps(trimmed, ensure_ascii=False)
 
 
-def select_and_summarize(articles: list[dict]) -> list[dict]:
-    """후보 기사 목록을 받아 중복 제거/필터링/번역/요약 후 상위 TOP_N개를 반환한다."""
+DEDUP_PROMPT = """\
+당신은 뉴스 중복 판별기입니다. 아래 JSON에는 "current"(이번 호 후보 기사)와 "past"(최근 며칠간 \
+이미 발행된 기사 제목)가 있습니다. 같은 사건/발표/이슈를 다루는 기사끼리 묶으세요.
+
+기준:
+- 제목 표현, 매체, 세부 수치가 달라도 같은 사건·같은 시장 움직임(예: 같은 날의 미국 증시 하락, \
+같은 기업의 같은 실적/인수 소식, 같은 정책 발표)을 다루면 중복입니다.
+- 같은 큰 주제(예: 금리, 코스피)라도 서로 다른 사건이면 중복이 아닙니다.
+- 이미 발행된 기사("past")와 같은 사건이면서 새로운 전개가 없는 기사는 past와 함께 묶으세요.
+
+반드시 아래 JSON으로만 답하세요. 중복 묶음이 없으면 빈 배열입니다. 묶음에는 id(정수 또는 "p숫자" 문자열)를 \
+그대로 넣으세요:
+{"groups": [[0, 4], [2, "p1"]]}
+"""
+
+
+def _find_duplicate_ids(client: OpenAI, items: list[dict], recent_titles: list[str]) -> set[int]:
+    """items(순위순) 중 버려야 할 인덱스 집합. 같은 사건 묶음에서는 가장 앞순위만 남기고,
+    이미 발행된 기사(recent_titles)와 묶인 기사는 모두 버린다."""
+    payload = {
+        "current": [{"id": i, "title": it["title"], "summary": it["summary"]} for i, it in enumerate(items)],
+        "past": [{"id": f"p{j}", "title": t} for j, t in enumerate(recent_titles)],
+    }
+    response = client.chat.completions.create(
+        model=config.OPENAI_MODEL,
+        messages=[
+            {"role": "system", "content": DEDUP_PROMPT},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ],
+        response_format={"type": "json_object"},
+        temperature=0,
+    )
+    try:
+        groups = json.loads(response.choices[0].message.content).get("groups", [])
+    except json.JSONDecodeError:
+        return set()
+
+    drop: set[int] = set()
+    for group in groups:
+        if not isinstance(group, list):
+            continue
+        current = sorted(g for g in group if isinstance(g, int) and 0 <= g < len(items))
+        has_past = any(isinstance(g, str) and g.startswith("p") for g in group)
+        if has_past:
+            drop.update(current)
+        else:
+            drop.update(current[1:])
+    return drop
+
+
+def select_and_summarize(articles: list[dict], recent_titles: list[str] | None = None) -> list[dict]:
+    """후보 기사 목록을 받아 중복 제거/필터링/번역/요약 후 상위 TOP_N개를 반환한다.
+    recent_titles는 최근 발행된 기사 제목으로, 같은 사건을 다시 싣지 않는 데 쓴다."""
     if not articles:
         return []
     if not config.OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY 환경변수가 설정되지 않았습니다.")
 
     client = OpenAI(api_key=config.OPENAI_API_KEY)
+    # 중복 제거로 줄어들 것을 감안해 여유분을 더 뽑는다.
+    fetch_n = config.TOP_N + DEDUP_SPARE
     response = client.chat.completions.create(
         model=config.OPENAI_MODEL,
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT.format(top_n=config.TOP_N)},
+            {"role": "system", "content": SYSTEM_PROMPT.format(top_n=fetch_n)},
             {"role": "user", "content": _build_candidates_payload(articles)},
         ],
         response_format={"type": "json_object"},
@@ -92,7 +150,7 @@ def select_and_summarize(articles: list[dict]) -> list[dict]:
         raise RuntimeError(f"OpenAI 응답을 JSON으로 파싱하지 못했습니다: {content!r}") from exc
 
     result = []
-    for item in data.get("articles", [])[: config.TOP_N]:
+    for item in data.get("articles", [])[:fetch_n]:
         idx = item.get("id")
         if not isinstance(idx, int) or not (0 <= idx < len(articles)):
             continue
@@ -107,4 +165,12 @@ def select_and_summarize(articles: list[dict]) -> list[dict]:
                 "source": original["source"],
             }
         )
-    return result
+
+    try:
+        drop = _find_duplicate_ids(client, result, recent_titles or [])
+    except Exception:
+        # 중복 판별 호출이 실패해도 브리핑 자체는 발행되도록 한다.
+        logger.exception("중복 판별 실패, 중복 제거 없이 진행합니다.")
+        drop = set()
+    result = [it for i, it in enumerate(result) if i not in drop]
+    return result[: config.TOP_N]
