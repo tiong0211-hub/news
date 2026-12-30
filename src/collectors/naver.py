@@ -16,7 +16,7 @@ def _strip_tags(text: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", text or ""))
 
 
-def fetch(display_per_query: int = 30) -> list[dict]:
+def fetch(display_per_query: int = 100) -> list[dict]:
     """네이버 검색 API로 키워드별 최신 경제 뉴스를 가져와, 신뢰 언론사(DOMESTIC_SOURCE_DOMAINS)
     도메인의 기사만 표준 형식으로 반환한다."""
     if not config.NAVER_CLIENT_ID or not config.NAVER_CLIENT_SECRET:

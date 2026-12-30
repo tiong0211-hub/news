@@ -9,6 +9,7 @@ from . import config
 logger = logging.getLogger(__name__)
 
 DEDUP_SPARE = 5
+MAX_ROUNDS = 3
 
 SYSTEM_PROMPT = """\
 당신은 개인 투자자를 위한 경제 뉴스 에디터입니다. 아래 후보 기사 목록(JSON)을 검토해서 \
@@ -122,21 +123,14 @@ def _find_duplicate_ids(client: OpenAI, items: list[dict], recent_titles: list[s
     return drop
 
 
-def select_and_summarize(articles: list[dict], recent_titles: list[str] | None = None) -> list[dict]:
-    """후보 기사 목록을 받아 중복 제거/필터링/번역/요약 후 상위 TOP_N개를 반환한다.
-    recent_titles는 최근 발행된 기사 제목으로, 같은 사건을 다시 싣지 않는 데 쓴다."""
+def _select(client: OpenAI, articles: list[dict], count: int) -> list[dict]:
+    """후보에서 중요도 순으로 최대 count건을 골라 요약한다."""
     if not articles:
         return []
-    if not config.OPENAI_API_KEY:
-        raise RuntimeError("OPENAI_API_KEY 환경변수가 설정되지 않았습니다.")
-
-    client = OpenAI(api_key=config.OPENAI_API_KEY)
-    # 중복 제거로 줄어들 것을 감안해 여유분을 더 뽑는다.
-    fetch_n = config.TOP_N + DEDUP_SPARE
     response = client.chat.completions.create(
         model=config.OPENAI_MODEL,
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT.format(top_n=fetch_n)},
+            {"role": "system", "content": SYSTEM_PROMPT.format(top_n=count)},
             {"role": "user", "content": _build_candidates_payload(articles)},
         ],
         response_format={"type": "json_object"},
@@ -149,11 +143,12 @@ def select_and_summarize(articles: list[dict], recent_titles: list[str] | None =
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"OpenAI 응답을 JSON으로 파싱하지 못했습니다: {content!r}") from exc
 
-    result = []
-    for item in data.get("articles", [])[:fetch_n]:
+    result, used = [], set()
+    for item in data.get("articles", [])[:count]:
         idx = item.get("id")
-        if not isinstance(idx, int) or not (0 <= idx < len(articles)):
+        if not isinstance(idx, int) or not (0 <= idx < len(articles)) or idx in used:
             continue
+        used.add(idx)
         original = articles[idx]
         result.append(
             {
@@ -165,13 +160,41 @@ def select_and_summarize(articles: list[dict], recent_titles: list[str] | None =
                 "source": original["source"],
             }
         )
+    return result
 
-    try:
-        drop = _find_duplicate_ids(client, result, recent_titles or [])
-    except Exception:
-        # 중복 판별 호출이 실패해도 브리핑 자체는 발행되도록 한다.
-        logger.exception("중복 판별 실패, 중복 제거 없이 진행합니다.")
-        drop = set()
-    logger.info("선별 %d건 중 중복 %d건 제외", len(result), len(drop))
-    result = [it for i, it in enumerate(result) if i not in drop]
-    return result[: config.TOP_N]
+
+def select_and_summarize(articles: list[dict], recent_titles: list[str] | None = None) -> list[dict]:
+    """후보 기사 목록을 받아 중복 제거/필터링/번역/요약 후 상위 TOP_N개를 반환한다.
+    recent_titles는 최근 발행된 기사 제목으로, 같은 사건을 다시 싣지 않는 데 쓴다."""
+    if not articles:
+        return []
+    if not config.OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY 환경변수가 설정되지 않았습니다.")
+
+    client = OpenAI(api_key=config.OPENAI_API_KEY)
+    recent_titles = recent_titles or []
+    selected: list[dict] = []
+    remaining = list(articles)
+
+    # 1차 선별 후 TOP_N에 못 미치면, 아직 안 쓴 후보에서 부족분을 다시 뽑아 채운다.
+    for round_no in range(1, MAX_ROUNDS + 1):
+        picked = _select(client, remaining, config.TOP_N - len(selected) + DEDUP_SPARE)
+        if not picked:
+            break
+        items = selected + picked
+        try:
+            drop = _find_duplicate_ids(client, items, recent_titles)
+        except Exception:
+            # 중복 판별 호출이 실패해도 브리핑 자체는 발행되도록 한다.
+            logger.exception("중복 판별 실패, 중복 제거 없이 진행합니다.")
+            drop = set()
+        logger.info("%d차 선별 %d건, 중복 %d건 제외", round_no, len(picked), len(drop))
+        selected = [it for i, it in enumerate(items) if i not in drop]
+        if len(selected) >= config.TOP_N:
+            break
+        used_links = {it["link"] for it in picked}
+        remaining = [a for a in remaining if a["link"] not in used_links]
+
+    if len(selected) < config.TOP_N:
+        logger.warning("유효 후보가 부족해 %d건만 선별했습니다.", len(selected))
+    return selected[: config.TOP_N]
