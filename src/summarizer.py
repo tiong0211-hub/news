@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 
 DEDUP_SPARE = 5
 MAX_ROUNDS = 3
+BUCKET_MINIMUMS = {"macro": 2, "domestic": 3, "foreign": 3}
 
 SYSTEM_PROMPT = """\
 당신은 개인 투자자를 위한 경제 뉴스 에디터입니다. 아래 후보 기사 목록(JSON)을 검토해서 \
@@ -19,8 +20,16 @@ SYSTEM_PROMPT = """\
 1. 같은 사건을 다루는 중복/유사 기사는 하나로 합치고, 가장 정보가 풍부한 기사의 링크를 사용하세요.
 2. 단순 홍보, 연예/스포츠, 투자와 무관한 내용, 낚시성 제목 기사는 제외하세요.
 3. 해외(영문) 기사는 자연스러운 한국어로 번역/의역해서 요약하세요.
-4. 금리, 환율, 증시 지수, 주요 기업 실적, 원자재, 부동산, 정책 발표 등 투자 판단에 실질적으로 \
-도움이 되는 뉴스를 우선하세요.
+4. 각 기사의 중요도 score(0~100)를 아래 배점의 합으로 매기고, score가 높은 순서로 나열하세요.
+   - 시장 영향 범위(0~40): 금리 결정·환율 급변·지수 급등락 > 산업 전반 > 개별 소형주
+   - 새로운 사실(0~25): 발표·결정·확정 수치 > 전망·해설
+   - 투자 판단 연결성(0~25): 보유·매매 판단에 바로 영향을 주는 정도
+   - 규모와 수치(0~10): 금액·증감률이 분명한 정도
+4-1. 칼럼, 재테크 상담, 사용법·주의점 안내, 홍보성 기사는 low_priority를 true로 하고, 다른 기사로 개수를 \
+채울 수 없을 때만 포함하세요.
+4-2. 각 기사의 bucket을 하나만 정하세요. "macro"는 국가를 불문한 금리·환율·물가·통화/재정정책·원자재, \
+"domestic"은 그 외 국내 증시·산업·기업·부동산, "foreign"은 그 외 해외 소식입니다. 후보가 있다면 \
+결과에 macro 2건, domestic 3건, foreign 3건 이상을 포함하세요.
 5. "중복"은 동일한 사건/발표를 다루는 기사끼리만 하나로 합치세요 (예: 같은 기업의 같은 실적 발표를 \
 보도한 여러 매체 기사). 같은 업종이나 같은 대분류 주제라도 다루는 사건이 다르면(예: A사 실적 vs \
 B사 실적, 원/달러 환율 vs 원/엔 환율) 서로 다른 기사로 취급해 모두 후보로 유지하세요. 다양성을 \
@@ -52,7 +61,10 @@ B사 실적, 원/달러 환율 vs 원/엔 환율) 서로 다른 기사로 취급
       "id": 0,
       "title": "한국어 제목",
       "summary": "한국어 요약 (2~3문장)",
-      "category": "국내" 또는 "해외"
+      "category": "국내" 또는 "해외",
+      "bucket": "macro" 또는 "domestic" 또는 "foreign",
+      "score": 0,
+      "low_priority": false
     }}
   ]
 }}
@@ -158,9 +170,33 @@ def _select(client: OpenAI, articles: list[dict], count: int) -> list[dict]:
                 "link": original["link"],
                 "published": original["published"],
                 "source": original["source"],
+                "bucket": item.get("bucket", ""),
+                "score": _score(item),
+                "low_priority": item.get("low_priority") is True,
             }
         )
-    return result
+    return sorted(result, key=_rank)
+
+
+def _score(item: dict) -> float:
+    try:
+        return float(item.get("score", 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _rank(item: dict) -> tuple:
+    return (item["low_priority"], -item["score"])
+
+
+def _compose(items: list[dict]) -> list[dict]:
+    """분야별 최소 개수를 먼저 채우고, 나머지는 점수순으로 채워 TOP_N개를 구성한다."""
+    ranked = sorted(items, key=_rank)
+    chosen: list[dict] = []
+    for bucket, minimum in BUCKET_MINIMUMS.items():
+        chosen += [it for it in ranked if it["bucket"] == bucket and not it["low_priority"]][:minimum]
+    chosen += [it for it in ranked if it not in chosen]
+    return sorted(chosen[: config.TOP_N], key=_rank)
 
 
 def select_and_summarize(articles: list[dict], recent_titles: list[str] | None = None) -> list[dict]:
@@ -197,4 +233,4 @@ def select_and_summarize(articles: list[dict], recent_titles: list[str] | None =
 
     if len(selected) < config.TOP_N:
         logger.warning("유효 후보가 부족해 %d건만 선별했습니다.", len(selected))
-    return selected[: config.TOP_N]
+    return _compose(selected)
