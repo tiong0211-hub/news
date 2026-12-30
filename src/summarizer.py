@@ -172,5 +172,6 @@ def select_and_summarize(articles: list[dict], recent_titles: list[str] | None =
         # 중복 판별 호출이 실패해도 브리핑 자체는 발행되도록 한다.
         logger.exception("중복 판별 실패, 중복 제거 없이 진행합니다.")
         drop = set()
+    logger.info("선별 %d건 중 중복 %d건 제외", len(result), len(drop))
     result = [it for i, it in enumerate(result) if i not in drop]
     return result[: config.TOP_N]
